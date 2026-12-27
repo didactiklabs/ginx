@@ -2,15 +2,15 @@ package cmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
-	"path"
 	"strings"
 	"syscall"
 	"time"
 
-	"github.com/go-git/go-git/v5"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
@@ -19,165 +19,128 @@ import (
 )
 
 var (
-	versionFlag      bool
-	nowFlag          bool
-	exitFailFlag     bool
-	version          string
-	logLevelFlag     string
-	sourceFlag       string
-	branchFlag       string
-	pollIntervalFlag int
+	versionFlag        bool
+	nowFlag            bool
+	exitFailFlag       bool
+	version            string
+	logLevelFlag       string
+	sourceFlag         string
+	branchFlag         string
+	stateFileFlag      string
+	pollIntervalFlag   int
+	networkTimeoutFlag time.Duration
+	commandTimeoutFlag time.Duration
 )
 
 var RootCmd = &cobra.Command{
-	Use:   "ginx [flags] -- <command>",
-	Short: "ginx",
-	Long:  `Ginx is a cli tool that watch a remote repository and run an arbitrary command on changes/updates.`,
-	PersistentPreRun: func(_ *cobra.Command, _ []string) {
-		initConfig()
-	},
-	Run:  run,
-	Args: cobra.ArbitraryArgs,
+	Use:               "ginx [flags] -- <command>",
+	Short:             "ginx",
+	Long:              `Ginx is a cli tool that watch a remote repository and run an arbitrary command on changes/updates.`,
+	Args:              cobra.ArbitraryArgs,
+	SilenceUsage:      true,
+	SilenceErrors:     true,
+	DisableAutoGenTag: true,
+	RunE:              run,
 }
 
-func run(_ *cobra.Command, args []string) {
-	defer utils.SyncLogger()
-
+func run(cmd *cobra.Command, args []string) error {
 	if versionFlag {
 		fmt.Printf("%s", version)
-		return
+		return nil
+	}
+	if err := initConfig(); err != nil {
+		return err
+	}
+	defer utils.SyncLogger()
+	if err := validate(); err != nil {
+		return err
+	}
+	if strings.HasPrefix(sourceFlag, "http://") || strings.HasPrefix(sourceFlag, "git://") {
+		utils.Logger.Warn("The source is not encrypted or authenticated: anyone on the network path can change what runs here.")
 	}
 
-	source := sourceFlag
-	branch := branchFlag
-	interval := time.Duration(pollIntervalFlag) * time.Second
-	projectName := path.Base(strings.TrimSuffix(source, "/"))
-
-	dir, err := os.MkdirTemp("", fmt.Sprintf("ginx-%s-*", projectName))
-	if err != nil {
-		utils.Logger.Fatal("Failed to create temporary directory.", zap.Error(err))
-	}
-	defer os.RemoveAll(dir)
-
-	r, err := initRepo(source, branch, dir)
-	if err != nil {
-		utils.Logger.Fatal("Failed to initialize repository.", zap.Error(err))
-	}
-
-	if nowFlag {
-		runOnce(args, dir)
-		return
-	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(cmd.Context(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	poll(ctx, r, source, branch, dir, args, interval)
+	root, err := newRoot(sourceFlag)
+	if err != nil {
+		return fmt.Errorf("create temporary directory: %w", err)
+	}
+	defer os.RemoveAll(root)
+
+	w := &watcher{
+		source:         sourceFlag,
+		branch:         branchFlag,
+		root:           root,
+		command:        args,
+		interval:       time.Duration(pollIntervalFlag) * time.Second,
+		networkTimeout: networkTimeoutFlag,
+		commandTimeout: commandTimeoutFlag,
+		stateFile:      stateFileFlag,
+		exitOnFail:     exitFailFlag,
+	}
+	if nowFlag {
+		return w.runOnce(ctx)
+	}
+	return w.watch(ctx)
 }
 
-func initRepo(source, branch, dir string) (*git.Repository, error) {
-	if !utils.IsRepoCloned(source) {
-		utils.Logger.Info("Cloning repository.", zap.String("url", source), zap.String("branch", branch))
-		return utils.CloneRepo(source, branch, dir)
+func validate() error {
+	switch {
+	case sourceFlag == "":
+		return errors.New("--source is required")
+	case branchFlag == "":
+		return errors.New("--branch must not be empty")
+	case pollIntervalFlag < 1:
+		return errors.New("--interval must be at least 1 second")
+	case networkTimeoutFlag <= 0:
+		return errors.New("--network-timeout must be positive")
+	case commandTimeoutFlag < 0:
+		return errors.New("--command-timeout must not be negative")
 	}
-	utils.Logger.Info("Repository already exists, opening directory.", zap.String("directory", dir))
-	return git.PlainOpen(dir)
+	return nil
 }
 
-func runOnce(args []string, dir string) {
-	if len(args) == 0 {
-		return
+func initConfig() error {
+	levels := map[string]zapcore.Level{
+		"debug": zapcore.DebugLevel,
+		"info":  zapcore.InfoLevel,
+		"error": zapcore.ErrorLevel,
 	}
-	utils.Logger.Info("Running command.", zap.String("command", args[0]), zap.Any("args", args[1:]))
-	if err := utils.RunCommand(dir, args[0], args[1:]...); err != nil {
-		utils.Logger.Error("Failed to run command.", zap.Error(err))
+	level, ok := levels[logLevelFlag]
+	if !ok {
+		return fmt.Errorf("unknown log level %q (debug, info, error)", logLevelFlag)
 	}
+	utils.InitializeLogger(level)
+	return nil
 }
 
-func poll(
-	ctx context.Context,
-	r *git.Repository,
-	source, branch, dir string,
-	args []string,
-	interval time.Duration,
-) {
-	for {
-		select {
-		case <-ctx.Done():
-			utils.Logger.Info("Shutdown signal received, exiting.")
-			return
-		default:
-		}
-
-		remoteCommit, err := utils.GetLatestRemoteCommit(r, branch)
-		if err != nil {
-			utils.Logger.Fatal("Error fetching remote commit.", zap.Error(err))
-		}
-		utils.Logger.Debug("Fetched remote commit.", zap.String("remoteCommit", remoteCommit))
-
-		localCommit, err := utils.GetLatestLocalCommit(dir)
-		if err != nil {
-			utils.Logger.Fatal("Error fetching local commit.", zap.Error(err))
-		}
-		utils.Logger.Debug("Fetched local commit.", zap.String("localCommit", localCommit))
-
-		if remoteCommit == localCommit {
-			utils.Logger.Info(
-				"No changes detected.",
-				zap.String("url", source),
-				zap.String("branch", branch),
-			)
-			time.Sleep(interval)
-			continue
-		}
-
-		utils.Logger.Info("Detected remote changes.", zap.String("url", source), zap.String("branch", branch))
-
-		if err := utils.PullRepo(r); err != nil {
-			utils.Logger.Info("Failed to pull, recloning.", zap.String("url", source))
-			newR, cloneErr := utils.CloneRepo(source, branch, dir)
-			if cloneErr != nil {
-				utils.Logger.Fatal("Failed to reclone repository.", zap.Error(cloneErr))
-			}
-			r = newR
-		}
-
-		if len(args) > 0 {
-			utils.Logger.Info("Running command.", zap.String("command", args[0]), zap.Any("args", args[1:]))
-			if err := utils.RunCommand(dir, args[0], args[1:]...); err != nil {
-				if exitFailFlag {
-					utils.Logger.Fatal("Failed to run command.", zap.Error(err))
-				}
-				utils.Logger.Error("Failed to run command.", zap.Error(err))
-			}
-		}
-
-		time.Sleep(interval)
+func exitCode(err error) int {
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && exit.ExitCode() > 0 {
+		return exit.ExitCode()
 	}
-}
-
-func initConfig() {
-	logLevel := zapcore.InfoLevel
-	switch logLevelFlag {
-	case "debug":
-		logLevel = zapcore.DebugLevel
-	case "error":
-		logLevel = zapcore.ErrorLevel
-	}
-	utils.InitializeLogger(logLevel)
+	return 1
 }
 
 func Execute() {
-	err := RootCmd.Execute()
-	if err != nil {
-		os.Exit(1)
+	if err := RootCmd.ExecuteContext(context.Background()); err != nil {
+		utils.Logger.Error("ginx failed.", zap.Error(err))
+		fmt.Fprintln(os.Stderr, "ginx:", err)
+		os.Exit(exitCode(err))
 	}
 }
 
 func init() {
 	RootCmd.Flags().BoolVarP(&versionFlag, "version", "v", false, "display version information")
 	RootCmd.Flags().BoolVar(&nowFlag, "now", false, "run the command on the targeted branch now")
-	RootCmd.Flags().BoolVar(&exitFailFlag, "exit-on-fail", false, "exit on command fail")
+	RootCmd.Flags().BoolVar(&exitFailFlag, "exit-on-fail", false, "exit when the command fails instead of retrying it")
+	RootCmd.Flags().StringVar(
+		&stateFileFlag, "state-file", "",
+		"file that keeps the last commit applied successfully, so a commit missed or failed before a restart is applied",
+	)
+	RootCmd.Flags().DurationVar(&networkTimeoutFlag, "network-timeout", 5*time.Minute, "time limit for each git network operation")
+	RootCmd.Flags().DurationVar(&commandTimeoutFlag, "command-timeout", 0, "time limit for the command (0 for none)")
 	RootCmd.PersistentFlags().StringVarP(&logLevelFlag, "log-level", "l", "info", "override log level (debug, info, error)")
 	RootCmd.PersistentFlags().StringVarP(&sourceFlag, "source", "s", "", "git repository to watch")
 	RootCmd.PersistentFlags().StringVarP(&branchFlag, "branch", "b", "main", "branch to watch")

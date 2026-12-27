@@ -5,7 +5,7 @@ import (
 	"go.uber.org/zap/zapcore"
 )
 
-var Logger *zap.Logger
+var Logger = zap.NewNop()
 
 func InitializeLogger(logLevel zapcore.Level) {
 	config := zap.Config{
@@ -21,15 +21,13 @@ func InitializeLogger(logLevel zapcore.Level) {
 		ErrorOutputPaths: []string{"stderr"},
 	}
 
-	var err error
-	Logger, err = config.Build()
+	logger, err := config.Build()
 	if err != nil {
 		panic(err)
 	}
+	Logger = logger
 }
 
 func SyncLogger() {
-	if Logger != nil {
-		_ = Logger.Sync()
-	}
+	_ = Logger.Sync()
 }

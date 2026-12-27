@@ -5,18 +5,17 @@
 **ginx** is a lightweight Go CLI tool that monitors remote Git repositories for changes and executes custom commands when updates are detected. Built for automating deployments, tasks, and workflows.
 
 - **Module:** `github.com/didactiklabs/ginx`
-- **Go version:** 1.26.4
+- **Go version:** see `go.mod`
 - **License:** MIT
-- **Current version:** v0.0.7
 
 ## Tech Stack
 
 | Component | Technology |
 |---|---|
-| Language | Go 1.26.4 |
-| CLI framework | `github.com/spf13/cobra` v1.8.1 |
-| Git operations | `github.com/go-git/go-git/v5` v5.13.2 |
-| Logging | `go.uber.org/zap` v1.27.0 |
+| Language | Go (version in `go.mod`) |
+| CLI framework | `github.com/spf13/cobra` |
+| Git operations | `github.com/go-git/go-git/v5` |
+| Logging | `go.uber.org/zap` |
 | Release/Build | GoReleaser v2 |
 | CI/CD | GitHub Actions |
 | Linting | gofumpt + golines (max 140 chars) |
@@ -28,10 +27,13 @@
 ├── main.go                       # Entry point
 ├── go.mod / go.sum               # Go module files
 ├── cmd/
-│   └── root.go                   # Cobra CLI command definitions
+│   ├── root.go                   # Cobra CLI command definitions
+│   └── watcher.go                # Clone, poll, run and retry loop
 ├── internal/
 │   └── utils/
-│       ├── git.go                # Git clone, pull, commit checking
+│       ├── command.go            # Runs the command (timeout, SIGTERM)
+│       ├── git.go                # Git clone, sync, commit checking, URL redaction
+│       ├── state.go              # Last applied commit on disk
 │       └── zap.go                # Logger initialization
 ├── scripts/
 │   └── gen_doc.go                # CLI doc generator
@@ -77,7 +79,7 @@ goreleaser release --snapshot
 - **Formatting:** `gofumpt` (stricter than gofmt), max line length 140 via `golines`
 - **Package layout:** `main.go` at root, cobra commands in `cmd/`, shared utilities in `internal/utils/`
 - **Naming:** Flag vars use camelCase with `Flag` suffix (e.g., `sourceFlag`). Exported types/funcs use PascalCase.
-- **Error handling:** Fatal errors use `utils.Logger.Fatal(...)`. Non-fatal use `utils.Logger.Error(...)`. Clean up temp dirs with `os.RemoveAll(dir)` on error paths.
+- **Error handling:** Return errors up to `Execute`; never call `Logger.Fatal` or `os.Exit` elsewhere, it skips the temp dir cleanup. Pass git errors through `utils.RedactError`, they can contain the source URL and its credentials.
 - **Logging:** Structured JSON via zap. Levels: debug, info, error. Set via `--log-level` flag.
 - **No comments** in code unless explicitly requested.
 - **No emojis** in code or docs unless explicitly requested.
@@ -89,15 +91,13 @@ goreleaser release --snapshot
 
 ## Architecture Notes
 
-1. **Flow:** Create temp dir → clone remote repo → poll at interval → compare remote/local commits → pull + run command on change.
-2. **`internal/utils/git.go`:** Pure Go git via `go-git`. Functions: `IsRepoCloned`, `CloneRepo`, `PullRepo`, `RunCommand`, `GetLatestRemoteCommit`, `GetLatestLocalCommit`.
-3. **`internal/utils/zap.go`:** Exports a global `Logger` variable initialized in `cmd/root.go`'s `PersistentPreRun`.
-4. **Version injection:** `cmd.version` set via ldflags at build time by GoReleaser.
+1. **Flow:** clone into a temp dir, then each interval compare the remote branch with the last *applied* commit; if they differ, hard-reset the checkout to the remote (force pushes included) and run the command with `GINX_COMMIT` set.
+2. **A commit counts as applied only when the command succeeded.** Until then it is retried, with a delay that doubles up to 10 minutes. Network errors are retried the same way; ginx only exits on its own with `--exit-on-fail`, `--now` or bad flags.
+3. **`--state-file`** keeps the last applied commit across restarts. Without it, a restarted ginx takes the current commit as applied and only runs on the next one. With it and no file yet, the command runs once at start.
+4. **Shutdown:** SIGINT/SIGTERM stops the wait at once and sends SIGTERM to a running command, killed after 30 seconds.
+5. **`--now`** exits with the command's exit code.
+6. **Version injection:** `cmd.version` set via ldflags at build time by GoReleaser.
 
-## Known Gaps
+## Tests
 
-- No test files (`*_test.go`) exist despite CI running `go test`.
-- No `.gitignore` file.
-- No Makefile or Dockerfile.
-- `IsRepoCloned` only checks directory existence, not git validity.
-- Temp dir cleanup lacks defer-based safety for unexpected process termination.
+`cmd/watcher_test.go` runs the loop against real local repositories, so `git` and `sh` must be on PATH.

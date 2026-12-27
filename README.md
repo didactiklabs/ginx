@@ -27,6 +27,8 @@
 - **Custom Commands**: Execute any command when changes are detected.
 - **Configurable Intervals**: Set the polling frequency for repository checks.
 - **Flexible Logging**: Adjust log levels for better visibility or minimal noise.
+- **Retries**: Network errors and failed commands are retried with an increasing delay.
+- **Survives Restarts**: `--state-file` remembers the last commit applied, so none is missed.
 - **Version Display**: Check the current version of the tool.
 - **Git Repo Work Directory Sandboxing**: It is possible to open your IDE as the ginx command and just work there until you close it. Each time you run this command, it will instantiate another working directory.
 
@@ -78,7 +80,7 @@ ginx --source https://github.com/didactiklabs/nixbook -b main --now -- colmena a
 Watch and trigger update on changes:
 
 ```bash
-ginx --source https://github.com/didactiklabs/nixOs-server -b main -n 60 -- colmena apply-local --sudo
+ginx --source https://github.com/didactiklabs/nixOs-server -b main -n 60 --state-file /var/lib/ginx/applied -- colmena apply-local --sudo
 ```
 
 Open your IDE in a sandbox of your repository:
